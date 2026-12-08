@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SurfSecuritySteps - Interactive Windows 10 Security Hardening Script
+    SuCS - Interactive Windows 10 Security Hardening Script (Southern Utah Cyber Security)
 .DESCRIPTION
     CyberPatriot-style interactive hardening script for Windows 10.
     Runs section-by-section with confirmations, pause-on-failure behavior,
@@ -13,19 +13,20 @@
     - Run in an elevated PowerShell session
 
 .PARAMETER LogPath
-    Optional path for log file. Defaults to Desktop\SurfSecurityLogs\<timestamp>-SurfSecurity.log
+    Optional path for log file. Defaults to Desktop\SuCSLogs\<timestamp>-SuCS.log
 
 .PARAMETER FailSafe
-    When enabled (default), stops on step failure and waits for manual intervention.
+    When true (default), stops on step failure and waits for manual intervention.
+    Disable with -FailSafe:$false
 
 .PARAMETER AutoConfirm
     When enabled, skips confirmation prompts (NOT recommended for competition use).
 #>
 
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding()]
 param(
     [string]$LogPath,
-    [switch]$FailSafe = $true,
+    [bool]$FailSafe = $true,
     [switch]$AutoConfirm = $false
 )
 
@@ -42,6 +43,9 @@ $Script:CurrentSection = 0
 $Script:LogFile = $null
 $Script:FailSafeMode = [bool]$FailSafe
 $Script:AutoConfirmMode = [bool]$AutoConfirm
+$Script:SkipNextSectionNumber = $null
+$Script:QuitRequested = $false
+$Script:NextSectionTitle = ''
 
 # -----------------------------------------------------------------------------
 # Logging / UX Helpers
@@ -53,7 +57,7 @@ function Initialize-Logging {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         $desktop = [Environment]::GetFolderPath('Desktop')
         if ([string]::IsNullOrWhiteSpace($desktop)) { $desktop = $env:USERPROFILE }
-        $logDir = Join-Path $desktop 'SurfSecurityLogs'
+        $logDir = Join-Path $desktop 'SuCSLogs'
     } else {
         $logDir = Split-Path -Path $Path -Parent
         if ([string]::IsNullOrWhiteSpace($logDir)) { $logDir = (Get-Location).Path }
@@ -65,12 +69,12 @@ function Initialize-Logging {
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-        $Script:LogFile = Join-Path $logDir "$stamp-SurfSecurity.log"
+        $Script:LogFile = Join-Path $logDir "$stamp-SuCS.log"
     } else {
         $Script:LogFile = $Path
     }
 
-    "=== SurfSecuritySteps Session Started ===" | Out-File -FilePath $Script:LogFile -Encoding UTF8
+    "=== SuCS Session Started ===" | Out-File -FilePath $Script:LogFile -Encoding UTF8
     Write-Log "Session ID: $($Script:SessionId)" "INFO"
     Write-Log "Start Time: $($Script:StartTime)" "INFO"
     Write-Log "FailSafe: $($Script:FailSafeMode) | AutoConfirm: $($Script:AutoConfirmMode)" "INFO"
@@ -111,7 +115,7 @@ function Write-SectionHeader {
     Write-Host $banner -ForegroundColor Cyan
     Write-Host ("SECTION {0}: {1}" -f $Number, $Title) -ForegroundColor Cyan
     Write-Host $banner -ForegroundColor Cyan
-    Write-Log "=== SECTION $Number: $Title ===" "INFO"
+    Write-Log "=== SECTION $Number : $Title ===" "INFO"
 }
 
 function Get-Confirmation {
@@ -159,12 +163,72 @@ function Get-PlainTextInput {
     return $value
 }
 
+function Get-SectionTransition {
+    <#
+    .SYNOPSIS
+        Prompts at end of a section for continue/skip/quit.
+    .OUTPUTS
+        'Continue', 'SkipNext', or 'Quit'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][int]$NextSectionNumber,
+        [string]$NextSectionTitle = ''
+    )
+
+    $label = if ([string]::IsNullOrWhiteSpace($NextSectionTitle)) {
+        "Continue to Section $NextSectionNumber"
+    } else {
+        "Continue to Section $NextSectionNumber ($NextSectionTitle)"
+    }
+
+    while ($true) {
+        $resp = Read-Host "$label [Enter=continue, s=skip, q=quit]"
+        if ($null -eq $resp) { $resp = '' }
+        $resp = $resp.Trim().ToLowerInvariant()
+        switch ($resp) {
+            '' { return 'Continue' }
+            'c' { return 'Continue' }
+            'continue' { return 'Continue' }
+            's' { return 'SkipNext' }
+            'skip' { return 'SkipNext' }
+            'q' { return 'Quit' }
+            'quit' { return 'Quit' }
+            default {
+                Write-Host "Please press Enter to continue, 's' to skip next section, or 'q' to quit." -ForegroundColor Yellow
+            }
+        }
+    }
+}
+
 function Invoke-SectionPause {
     [CmdletBinding()]
     param(
         [string]$Message = "Section paused for manual review. Press Enter to continue",
-        [switch]$AllowAbort
+        [switch]$AllowAbort,
+        [int]$NextSectionNumber = -1,
+        [string]$NextSectionTitle = ''
     )
+
+    # New standardized end-of-section behavior
+    if ($NextSectionNumber -ge 0) {
+        $action = Get-SectionTransition -NextSectionNumber $NextSectionNumber -NextSectionTitle $NextSectionTitle
+        switch ($action) {
+            'SkipNext' {
+                Write-Log "Operator chose to skip Section $NextSectionNumber from section boundary prompt." "WARN"
+                $Script:SkipNextSectionNumber = $NextSectionNumber
+                return 'Continue'
+            }
+            'Quit' {
+                Write-Log "Operator chose to quit at section boundary before Section $NextSectionNumber." "WARN"
+                $Script:QuitRequested = $true
+                return 'Quit'
+            }
+            default { return 'Continue' }
+        }
+    }
+
+    # Legacy/manual pause fallback
     if ($AllowAbort) {
         $resp = Read-Host "$Message (or type Q to quit)"
         if ($resp -match '^(q|quit)$') {
@@ -174,6 +238,7 @@ function Invoke-SectionPause {
     } else {
         Read-Host $Message | Out-Null
     }
+    return 'Continue'
 }
 
 function Add-SectionResult {
@@ -302,7 +367,6 @@ function Invoke-PreflightChecks {
             Write-Log "Internet connectivity appears available (TCP 443 to microsoft.com)." "PASS"
         } else {
             Write-Log "No internet connectivity detected. Some steps (updates/definitions) may fail." "WARN"
-            $script:ok = $true
         }
     } | Out-Null
 
@@ -318,11 +382,13 @@ function Invoke-PreflightChecks {
         Write-Log "User: $env:USERNAME" "INFO"
     } | Out-Null
 
-    # Confirmation gate
+    # End-of-section transition (Enter=continue, s=skip next, q=quit)
     Write-Host ""
     Write-Host "Pre-flight checks complete. Review output above before continuing." -ForegroundColor Yellow
-    if (-not (Get-Confirmation -Prompt "Continue to Section 1 (VM/Environment configuration)?" -DefaultYes)) {
-        throw "Stopped by user after pre-flight checks."
+    $Script:NextSectionTitle = 'Install Image / VM Configuration'
+    $transition = Invoke-SectionPause -NextSectionNumber 1 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) {
+        throw "Execution stopped by user at section boundary."
     }
 
     Add-SectionResult -Number 0 -Title "Pre-Flight Checks & Initialization" -Status "PASS" -Notes "Environment validated"
@@ -365,12 +431,31 @@ function Invoke-VMConfiguration {
     }
 
     Write-Host ""
-    Write-Host "Optional: set a local admin password now (plain-text prompt by request; NOT stored/logged)." -ForegroundColor Yellow
-    if (Get-Confirmation -Prompt "Do you want to set/reset a local account password now?" ) {
-        $targetUser = Read-Host "Enter local username to set password for (e.g. Administrator)"
-        if ([string]::IsNullOrWhiteSpace($targetUser)) {
-            Write-Log "No username provided; skipping password set." "SKIP"
-        } else {
+    Write-Host "Optional: set up a local admin account now (plain-text prompt by request; NOT stored/logged)." -ForegroundColor Yellow
+    Write-Host "If the account does not exist, it will be created and added to Administrators." -ForegroundColor Yellow
+    if (Get-Confirmation -Prompt "Do you want to set/reset/create a local admin account now?") {
+        $targetUser = $null
+        while ($true) {
+            $targetUser = Read-Host "Enter local admin username (choose a non-default name; do NOT use 'Administrator')"
+            if ($null -eq $targetUser) { $targetUser = '' }
+            $targetUser = $targetUser.Trim()
+
+            if ([string]::IsNullOrWhiteSpace($targetUser)) {
+                Write-Log "No username provided; skipping admin account setup." "SKIP"
+                $targetUser = $null
+                break
+            }
+
+            if ($targetUser.Equals('Administrator', [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Host "Hey, you should pick a different name as that is the default name." -ForegroundColor Yellow
+                Write-Log "Operator attempted to use reserved default admin name 'Administrator'; prompting again." "WARN"
+                continue
+            }
+
+            break
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($targetUser)) {
             $pw1 = Get-PlainTextInput -Prompt "Enter new password (visible/plain text)"
             $pw2 = Get-PlainTextInput -Prompt "Re-enter new password (visible/plain text)"
             if ($pw1 -ne $pw2) {
@@ -379,22 +464,64 @@ function Invoke-VMConfiguration {
             if ([string]::IsNullOrWhiteSpace($pw1)) {
                 throw "Empty password is not allowed."
             }
-            Invoke-Step -Name "Set local user password for '$targetUser'" -Critical -Action {
-                # Convert to SecureString in-memory only for the cmdlet; do not store/log plaintext.
+            Invoke-Step -Name "Set/create local admin account '$targetUser'" -Critical -Action {
+                # Convert to SecureString in-memory only for cmdlets; do not store/log plaintext.
                 $secure = ConvertTo-SecureString -String $pw1 -AsPlainText -Force
-                $user = Get-LocalUser -Name $targetUser -ErrorAction Stop
-                Set-LocalUser -Name $user.Name -Password $secure -ErrorAction Stop
-                Write-Log "Password updated for local user '$targetUser' (value not logged)." "PASS"
+                $existing = Get-LocalUser -Name $targetUser -ErrorAction SilentlyContinue
+                if ($null -eq $existing) {
+                    New-LocalUser -Name $targetUser -Password $secure -PasswordNeverExpires:$false -AccountNeverExpires:$true -UserMayNotChangePassword:$false -ErrorAction Stop | Out-Null
+                    Write-Log "Local user '$targetUser' created (password not logged)." "PASS"
+                    try {
+                        Enable-LocalUser -Name $targetUser -ErrorAction Stop
+                    } catch {
+                        Write-Log "Could not explicitly enable '$targetUser' after creation (may already be enabled): $($_.Exception.Message)" "WARN"
+                    }
+                } else {
+                    Set-LocalUser -Name $existing.Name -Password $secure -ErrorAction Stop
+                    Write-Log "Password updated for existing local user '$targetUser' (value not logged)." "PASS"
+                    if (-not $existing.Enabled) {
+                        if (Get-Confirmation -Prompt "User '$targetUser' exists but is disabled. Enable it?" -DefaultYes) {
+                            Enable-LocalUser -Name $targetUser -ErrorAction Stop
+                            Write-Log "User '$targetUser' enabled." "PASS"
+                        }
+                    }
+                }
+
+                # Ensure account is in Administrators group (create-if-missing request implies admin account)
+                $adminGroup = $null
+                try {
+                    $adminGroup = (Get-LocalGroup | Where-Object { $_.SID.Value -eq 'S-1-5-32-544' } | Select-Object -First 1).Name
+                } catch {}
+                if ([string]::IsNullOrWhiteSpace($adminGroup)) { $adminGroup = 'Administrators' }
+
+                try {
+                    $isMember = $false
+                    $members = Get-LocalGroupMember -Group $adminGroup -ErrorAction Stop
+                    foreach ($m in $members) {
+                        if ($m.Name -ieq $targetUser -or $m.Name -like "*\\$targetUser") { $isMember = $true; break }
+                    }
+                    if (-not $isMember) {
+                        Add-LocalGroupMember -Group $adminGroup -Member $targetUser -ErrorAction Stop
+                        Write-Log "Added '$targetUser' to '$adminGroup' group." "PASS"
+                    } else {
+                        Write-Log "User '$targetUser' is already a member of '$adminGroup'." "INFO"
+                    }
+                } catch {
+                    Write-Log "Could not verify/add '$targetUser' to '$adminGroup': $($_.Exception.Message)" "WARN"
+                }
+
                 # Best-effort cleanup of plaintext variables
                 $pw1 = $null; $pw2 = $null; $secure = $null
                 [GC]::Collect()
             } | Out-Null
         }
     } else {
-        Write-Log "Password set/reset skipped by operator." "SKIP"
+        Write-Log "Optional admin account setup skipped by operator." "SKIP"
     }
 
-    Invoke-SectionPause -Message "Section 1 complete. Press Enter to continue to Section 2" -AllowAbort
+    $Script:NextSectionTitle = 'Windows Update Configuration & Hardening'
+    $transition = Invoke-SectionPause -NextSectionNumber 2 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 1 -Title "Install Image / VM Configuration" -Status "PASS" -Notes "Checklist completed"
     return $true
 }
@@ -452,7 +579,7 @@ function Invoke-WindowsUpdateHardening {
         # Fallback: use UsoClient/com object hints (best effort, non-fatal)
         try {
             $svcMgr = New-Object -ComObject Microsoft.Update.ServiceManager -ErrorAction Stop
-            $svcMgr.ClientApplicationID = "SurfSecuritySteps"
+            $svcMgr.ClientApplicationID = "SuCSHardening"
             $svcMgr.AddService2("7971f918-a847-4430-9279-4a52d1efe18d", 7, "") | Out-Null
             Write-Log "Microsoft Update service registered via COM." "PASS"
         } catch {
@@ -494,9 +621,9 @@ function Invoke-WindowsUpdateHardening {
 
     Write-Host ""
     Write-Host "Windows Update settings applied. Verify in Settings > Update & Security if desired." -ForegroundColor Yellow
-    if (-not (Get-Confirmation -Prompt "Continue to Section 3 (Windows Defender / Firewall)?" -DefaultYes)) {
-        throw "Stopped by user after Section 2."
-    }
+    $Script:NextSectionTitle = 'Windows Defender & Firewall Hardening'
+    $transition = Invoke-SectionPause -NextSectionNumber 3 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
 
     Add-SectionResult -Number 2 -Title "Windows Update Configuration & Hardening" -Status "PASS" -Notes "AU policy configured; scan triggered (best effort)"
     return $true
@@ -576,16 +703,26 @@ function Invoke-DefenderFirewallHardening {
     } else {
         Invoke-Step -Name "Review Windows Defender status" -Action {
             $status = Get-MpComputerStatus
-            Write-Log ("AM Service Enabled: {0}" -f $status.AMServiceEnabled) "INFO"
-            Write-Log ("Antispyware Enabled: {0}" -f $status.AntispywareEnabled) "INFO"
-            Write-Log ("Antivirus Enabled: {0}" -f $status.AntivirusEnabled) "INFO"
-            Write-Log ("RealTimeProtectionEnabled: {0}" -f $status.RealTimeProtectionEnabled) "INFO"
-            Write-Log ("NISEnabled: {0}" -f $status.NISEnabled) "INFO"
-            Write-Log ("BehaviorMonitorEnabled: {0}" -f $status.BehaviorMonitorEnabled) "INFO"
-            Write-Log ("IoavProtectionEnabled: {0}" -f $status.IoavProtectionEnabled) "INFO"
-            Write-Log ("IsTamperProtected: {0}" -f $status.IsTamperProtected) "INFO"
-            if (-not $status.RealTimeProtectionEnabled) {
+            $props = @{}
+            foreach ($name in @('AMServiceEnabled','AntispywareEnabled','AntivirusEnabled','RealTimeProtectionEnabled','NISEnabled','BehaviorMonitorEnabled','IoavProtectionEnabled','IsTamperProtected')) {
+                if ($null -ne $status.PSObject.Properties[$name]) {
+                    $props[$name] = $status.PSObject.Properties[$name].Value
+                } else {
+                    $props[$name] = 'Unavailable'
+                }
+            }
+            Write-Log ("AM Service Enabled: {0}" -f $props['AMServiceEnabled']) "INFO"
+            Write-Log ("Antispyware Enabled: {0}" -f $props['AntispywareEnabled']) "INFO"
+            Write-Log ("Antivirus Enabled: {0}" -f $props['AntivirusEnabled']) "INFO"
+            Write-Log ("RealTimeProtectionEnabled: {0}" -f $props['RealTimeProtectionEnabled']) "INFO"
+            Write-Log ("NISEnabled: {0}" -f $props['NISEnabled']) "INFO"
+            Write-Log ("BehaviorMonitorEnabled: {0}" -f $props['BehaviorMonitorEnabled']) "INFO"
+            Write-Log ("IoavProtectionEnabled: {0}" -f $props['IoavProtectionEnabled']) "INFO"
+            Write-Log ("IsTamperProtected: {0}" -f $props['IsTamperProtected']) "INFO"
+            if ($props['RealTimeProtectionEnabled'] -eq $false) {
                 Write-Log "Real-time protection is OFF. Attempting to enable (may fail if tamper protection/third-party AV controls it)." "WARN"
+            } elseif ($props['RealTimeProtectionEnabled'] -eq 'Unavailable') {
+                Write-Log "RealTimeProtectionEnabled property unavailable on this build/edition." "WARN"
             }
         } | Out-Null
 
@@ -684,7 +821,9 @@ function Invoke-DefenderFirewallHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 3 complete. Press Enter to continue to Section 4" -AllowAbort
+    $Script:NextSectionTitle = 'Local Users, Groups, and Password Policy'
+    $transition = Invoke-SectionPause -NextSectionNumber 4 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 3 -Title "Windows Defender & Firewall Hardening" -Status "PASS" -Notes "Defender/firewall configured (best effort); exclusions/rules reviewed"
     return $true
 }
@@ -734,23 +873,54 @@ function Invoke-AccountPolicyHardening {
         }
     } | Out-Null
 
-    Invoke-Step -Name "Disable built-in Administrator account if not required (CAUTION)" -Action {
+    Invoke-Step -Name "Disable default built-in Administrator account" -Action {
         $admin = Get-LocalUser -Name 'Administrator' -ErrorAction SilentlyContinue
         if ($null -eq $admin) {
             Write-Log "Built-in Administrator account not found (possibly renamed)." "NOTE"
             return
         }
-        if ($admin.Enabled) {
-            Write-Host "CAUTION: Disabling the built-in Administrator can lock you out if no other admin exists." -ForegroundColor Yellow
-            if (Get-Confirmation -Prompt "Disable built-in Administrator account?" ) {
-                Disable-LocalUser -Name 'Administrator' -ErrorAction Stop
-                Write-Log "Built-in Administrator account disabled." "PASS"
-            } else {
-                Write-Log "Built-in Administrator left enabled (common/safe unless README says otherwise)." "NOTE"
+
+        if (-not $admin.Enabled) {
+            Write-Log "Built-in Administrator account already disabled." "PASS"
+            return
+        }
+
+        # Safety check: warn if no other enabled local Administrators member is obvious
+        $otherEnabledAdmin = $false
+        try {
+            $adminGroupName = (Get-LocalGroup | Where-Object { $_.SID.Value -eq 'S-1-5-32-544' } | Select-Object -First 1).Name
+            if ([string]::IsNullOrWhiteSpace($adminGroupName)) { $adminGroupName = 'Administrators' }
+            $members = Get-LocalGroupMember -Group $adminGroupName -ErrorAction Stop
+            foreach ($m in $members) {
+                $name = $m.Name
+                $leaf = if ($name -like '*\*') { ($name -split '\\')[-1] } else { $name }
+                if ($leaf.Equals('Administrator', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                $local = Get-LocalUser -Name $leaf -ErrorAction SilentlyContinue
+                if ($null -ne $local -and $local.Enabled) {
+                    $otherEnabledAdmin = $true
+                    break
+                }
+            }
+        } catch {
+            Write-Log "Could not fully verify alternate admin accounts before disabling Administrator: $($_.Exception.Message)" "WARN"
+        }
+
+        if (-not $otherEnabledAdmin) {
+            Write-Host "CAUTION: No other enabled local admin account was confirmed. Disabling Administrator could lock you out." -ForegroundColor Yellow
+            if (-not (Get-Confirmation -Prompt "Disable default built-in Administrator account anyway?")) {
+                Write-Log "Built-in Administrator left enabled because no alternate admin was confirmed and operator declined." "WARN"
+                return
             }
         } else {
-            Write-Log "Built-in Administrator already disabled." "PASS"
+            Write-Host "CAUTION: Confirm another admin account works before disabling the default Administrator." -ForegroundColor Yellow
+            if (-not (Get-Confirmation -Prompt "Disable default built-in Administrator account now?" -DefaultYes)) {
+                Write-Log "Built-in Administrator left enabled by operator choice." "WARN"
+                return
+            }
         }
+
+        Disable-LocalUser -Name 'Administrator' -ErrorAction Stop
+        Write-Log "Default built-in Administrator account disabled." "PASS"
     } | Out-Null
 
     Invoke-Step -Name "Set password/lockout policy (local)" -Action {
@@ -772,7 +942,7 @@ function Invoke-AccountPolicyHardening {
         foreach ($u in $users) {
             if (-not $u.PasswordRequired -and $u.Enabled) {
                 Write-Log "User '$($u.Name)' has PasswordRequired=False and is enabled. Fix this." "WARN"
-                if (Get-Confirmation -Prompt "Require password for '$($u.Name)'?" -DefaultYes) {
+                if (Get-Confirmation -Prompt "Require password for '$($u.Name)' ?" -DefaultYes) {
                     # Set-LocalUser can't toggle PasswordRequired directly in all cases; use ADSI
                     try {
                         $adsi = [ADSI]"WinNT://./$($u.Name),user"
@@ -803,7 +973,9 @@ function Invoke-AccountPolicyHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 4 complete. Review accounts/admins against README. Press Enter to continue to Section 5" -AllowAbort
+    $Script:NextSectionTitle = 'Services Hardening'
+    $transition = Invoke-SectionPause -NextSectionNumber 5 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 4 -Title "Local Users, Groups, and Password Policy" -Status "PASS" -Notes "Local account/policy baseline applied; manual admin review required"
     return $true
 }
@@ -840,7 +1012,7 @@ function Invoke-ServicesHardening {
             Write-Log "Service '$($c.Name)' not present. Skipping." "INFO"
             continue
         }
-        $msg = "Set service '$($c.Name)' ($($svc.DisplayName)) to $($c.Startup)? Rationale: $($c.Rationale). Risk: $($c.Risk)"
+        $msg = "Set service '$($c.Name)' ($($svc.DisplayName)) to $($c.Startup) ? Rationale: $($c.Rationale). Risk: $($c.Risk)"
         if (Get-Confirmation -Prompt $msg) {
             Invoke-Step -Name "Harden service $($c.Name)" -Action {
                 if ($c.Startup -eq 'Disabled' -and $svc.Status -ne 'Stopped') {
@@ -874,7 +1046,9 @@ function Invoke-ServicesHardening {
         }
     }
 
-    Invoke-SectionPause -Message "Section 5 complete. Press Enter to continue to Section 6" -AllowAbort
+    $Script:NextSectionTitle = 'Network & Protocol Hardening'
+    $transition = Invoke-SectionPause -NextSectionNumber 6 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 5 -Title "Services Hardening" -Status "PASS" -Notes "Service changes applied per operator confirmations"
     return $true
 }
@@ -893,7 +1067,7 @@ function Invoke-NetworkProtocolHardening {
             foreach ($feature in @('SMB1Protocol','SMB1Protocol-Client','SMB1Protocol-Server')) {
                 $f = Get-WindowsOptionalFeature -Online -FeatureName $feature -ErrorAction SilentlyContinue
                 if ($null -ne $f -and $f.State -eq 'Enabled') {
-                    if (Get-Confirmation -Prompt "Disable Windows optional feature '$feature'?" -DefaultYes) {
+                    if (Get-Confirmation -Prompt "Disable Windows optional feature '$feature' ?" -DefaultYes) {
                         Disable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
                         Write-Log "Disabled feature: $feature" "PASS"
                         $changed = $true
@@ -985,7 +1159,9 @@ function Invoke-NetworkProtocolHardening {
         Write-Log "Remote Assistance disabled (fAllowToGetHelp=0, fAllowFullControl=0)." "PASS"
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 6 complete. Press Enter to continue to Section 7" -AllowAbort
+    $Script:NextSectionTitle = 'Audit Policy & Logging'
+    $transition = Invoke-SectionPause -NextSectionNumber 7 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 6 -Title "Network & Protocol Hardening" -Status "PASS" -Notes "SMB/LLMNR/NetBIOS/RDP/Remote Assistance reviewed and hardened"
     return $true
 }
@@ -1050,7 +1226,9 @@ function Invoke-AuditPolicyHardening {
         Write-Log "EventLog service status: $($svc.Status), startup: $($svc.StartType)" "PASS"
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 7 complete. Press Enter to continue to Section 8" -AllowAbort
+    $Script:NextSectionTitle = 'Local Security / UAC / System Hardening'
+    $transition = Invoke-SectionPause -NextSectionNumber 8 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 7 -Title "Audit Policy & Logging" -Status "PASS" -Notes "Audit policy and logging baselines applied"
     return $true
 }
@@ -1141,7 +1319,9 @@ function Invoke-LocalSecurityHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 8 complete. Some settings require reboot. Press Enter to continue to Section 9" -AllowAbort
+    $Script:NextSectionTitle = 'Applications, Features, and Startup Review'
+    $transition = Invoke-SectionPause -NextSectionNumber 9 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 8 -Title "Local Security / UAC / System Hardening" -Status "PASS" -Notes "UAC/LSA/logon hardening applied (some changes may require reboot)"
     return $true
 }
@@ -1201,7 +1381,7 @@ function Invoke-AppFeatureHardening {
                 if ($f) {
                     Write-Log ("Feature {0}: {1}" -f $name, $f.State) "INFO"
                     if ($f.State -eq 'Enabled' -and $name -in @('TelnetClient','TFTP','SimpleTCP','SMB1Protocol','MicrosoftWindowsPowerShellV2','MicrosoftWindowsPowerShellV2Root')) {
-                        if (Get-Confirmation -Prompt "Disable feature '$name'? (recommended unless required)") {
+                        if (Get-Confirmation -Prompt "Disable feature '$name' ? (recommended unless required)") {
                             Disable-WindowsOptionalFeature -Online -FeatureName $name -NoRestart -ErrorAction Stop | Out-Null
                             Write-Log "Disabled feature '$name'." "PASS"
                         }
@@ -1228,18 +1408,20 @@ function Invoke-AppFeatureHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 9 complete. Remove unauthorized apps manually if needed. Press Enter to continue to Section 10" -AllowAbort
+    $Script:NextSectionTitle = 'Shares, Filesystem, and Remote Access Review'
+    $transition = Invoke-SectionPause -NextSectionNumber 10 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 9 -Title "Applications, Features, and Startup Review" -Status "PASS" -Notes "Inventory/review completed; manual removal may be required"
     return $true
 }
 # -----------------------------------------------------------------------------
 # SECTION 10: SHARES, FILESYSTEM, AND REMOTE ACCESS SURFACE
 # -----------------------------------------------------------------------------
-function Invoke-SharesAndSurfaceHardening {
+function Invoke-SharesAndAccessHardening {
     [CmdletBinding()]
     param()
 
-    Write-SectionHeader 10 "Shares, Filesystem, and Remote Access Surface"
+    Write-SectionHeader 10 "Shares, Filesystem, and Remote Access Review"
 
     Invoke-Step -Name "Enumerate SMB shares" -Action {
         if (Test-CommandExists 'Get-SmbShare') {
@@ -1250,7 +1432,7 @@ function Invoke-SharesAndSurfaceHardening {
             $nonAdmin = $shares | Where-Object { $_.Name -notin @('ADMIN$','C$','IPC$') -and $_.Special -ne $true }
             foreach ($s in $nonAdmin) {
                 Write-Log "Non-default share detected: $($s.Name)" "WARN"
-                if (Get-Confirmation -Prompt "Remove non-default share '$($s.Name)'? (Only if unauthorized)") {
+                if (Get-Confirmation -Prompt "Remove non-default share '$($s.Name)' ? (Only if unauthorized)") {
                     Remove-SmbShare -Name $s.Name -Force -ErrorAction Stop
                     Write-Log "Removed share '$($s.Name)'." "PASS"
                 } else {
@@ -1311,8 +1493,10 @@ function Invoke-SharesAndSurfaceHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 10 complete. Press Enter to continue to Section 11" -AllowAbort
-    Add-SectionResult -Number 10 -Title "Shares, Filesystem, and Remote Access Surface" -Status "PASS" -Notes "Shares/hosts/startup surfaces reviewed"
+    $Script:NextSectionTitle = 'Browser / Remote Tools / Common Misconfig Checks'
+    $transition = Invoke-SectionPause -NextSectionNumber 11 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
+    Add-SectionResult -Number 10 -Title "Shares, Filesystem, and Remote Access Review" -Status "PASS" -Notes "Shares/hosts/startup surfaces reviewed"
     return $true
 }
 # -----------------------------------------------------------------------------
@@ -1373,7 +1557,9 @@ function Invoke-CommonMisconfigHardening {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 11 complete. Press Enter to continue to Section 12" -AllowAbort
+    $Script:NextSectionTitle = 'Local Security Policy Export / Review'
+    $transition = Invoke-SectionPause -NextSectionNumber 12 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 11 -Title "Browser / Remote Tools / Common Misconfig Checks" -Status "PASS" -Notes "Common misconfig checks completed"
     return $true
 }
@@ -1386,7 +1572,7 @@ function Invoke-LocalSecurityPolicyReview {
 
     Write-SectionHeader 12 "Local Security Policy Export / Review (Best Effort)"
 
-    $exportPath = Join-Path $env:TEMP "SurfSecurity-secpol-export.inf"
+    $exportPath = Join-Path $env:TEMP "SuCS-secpol-export.inf"
 
     Invoke-Step -Name "Export local security policy with secedit" -Action {
         if (-not (Test-CommandExists 'secedit.exe')) {
@@ -1447,7 +1633,9 @@ function Invoke-LocalSecurityPolicyReview {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 12 complete. Press Enter to continue to Section 13" -AllowAbort
+    $Script:NextSectionTitle = 'Malware Scan / Defender Response Actions'
+    $transition = Invoke-SectionPause -NextSectionNumber 13 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 12 -Title "Local Security Policy Export / Review" -Status "PASS" -Notes "Policy exported/reviewed (best effort)"
     return $true
 }
@@ -1464,7 +1652,9 @@ function Invoke-MalwareScanActions {
     $defenderAvailable = Test-CommandExists 'Get-MpComputerStatus'
     if (-not $defenderAvailable) {
         Write-Log "Defender cmdlets unavailable. Use installed AV solution to run a full scan manually." "WARN"
-        Invoke-SectionPause -Message "Section 13 skipped (no Defender cmdlets). Press Enter to continue to Section 14" -AllowAbort
+        $Script:NextSectionTitle = 'System Integrity & Update Verification'
+        $transition = Invoke-SectionPause -NextSectionNumber 14 -NextSectionTitle $Script:NextSectionTitle
+        if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
         Add-SectionResult -Number 13 -Title "Malware Scan / Defender Response Actions" -Status "SKIP" -Notes "Defender cmdlets unavailable"
         return $true
     }
@@ -1532,7 +1722,9 @@ function Invoke-MalwareScanActions {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 13 complete. Press Enter to continue to Section 14" -AllowAbort
+    $Script:NextSectionTitle = 'System Integrity & Update Verification'
+    $transition = Invoke-SectionPause -NextSectionNumber 14 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 13 -Title "Malware Scan / Defender Response Actions" -Status "PASS" -Notes "Threats checked; scan run per operator choice"
     return $true
 }
@@ -1598,7 +1790,9 @@ function Invoke-SystemIntegrityChecks {
         Write-Log "Reminder: verify updates installed/rebooted in Windows Settings if required by scenario." "NOTE"
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 14 complete. Press Enter to continue to Section 15" -AllowAbort
+    $Script:NextSectionTitle = 'User Account Remediation'
+    $transition = Invoke-SectionPause -NextSectionNumber 15 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 14 -Title "System Integrity & Update Verification" -Status "PASS" -Notes "Integrity checks run per operator choice"
     return $true
 }
@@ -1614,22 +1808,72 @@ function Invoke-UserRemediation {
     Write-Log "This section is interactive and should be driven by the scenario README/authorized users list." "NOTE"
     Write-Log "Password prompts are UNMASKED by user request; values are not logged or stored." "NOTE"
 
-    Invoke-Step -Name "Review local users and prompt for actions" -Action {
+    Invoke-Step -Name "Bulk password change (optional, excludes one operator-specified account)" -Action {
+        Write-Host "WARNING: This sets the SAME password for ALL enabled local users except the one excluded account you specify." -ForegroundColor Yellow
+        if (-not (Get-Confirmation -Prompt "Change passwords for ALL enabled local users now (with one optional excluded account)?" )) {
+            Write-Log "Bulk password change skipped by operator." "SKIP"
+            return
+        }
+
+        $excludeUser = Read-Host "Enter ONE username to exclude from bulk password change (leave blank to exclude none)"
+        if ($null -eq $excludeUser) { $excludeUser = '' }
+        $excludeUser = $excludeUser.Trim()
+
+        $pw1 = Get-PlainTextInput -Prompt "Enter NEW password to apply to selected users (visible/plain text)"
+        $pw2 = Get-PlainTextInput -Prompt "Re-enter NEW password (visible/plain text)"
+        if ($pw1 -ne $pw2) { throw "Passwords did not match. Bulk password change aborted." }
+        if ([string]::IsNullOrWhiteSpace($pw1)) { throw "Empty password not allowed. Bulk password change aborted." }
+
+        $secure = ConvertTo-SecureString -String $pw1 -AsPlainText -Force
+        $users = Get-LocalUser | Sort-Object Name
+        $changed = 0
+        $skipped = 0
+
+        foreach ($u in $users) {
+            if (-not $u.Enabled) {
+                Write-Log "Bulk password: skipped disabled user '$($u.Name)'." "SKIP"
+                $skipped++
+                continue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($excludeUser) -and $u.Name.Equals($excludeUser, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Log "Bulk password: excluded operator-specified user '$($u.Name)'." "NOTE"
+                $skipped++
+                continue
+            }
+
+            try {
+                Set-LocalUser -Name $u.Name -Password $secure -ErrorAction Stop
+                Write-Log "Bulk password changed for '$($u.Name)' (value not logged)." "PASS"
+                $changed++
+            } catch {
+                Write-Log "Bulk password change FAILED for '$($u.Name)': $($_.Exception.Message)" "WARN"
+            }
+        }
+
+        Write-Log "Bulk password change complete. Changed=$changed Skipped=$skipped Excluded='$excludeUser'." "INFO"
+        if ([string]::IsNullOrWhiteSpace($excludeUser)) {
+            Write-Log "No exclusion account was specified; all enabled local users were targeted." "WARN"
+        }
+        $pw1 = $null; $pw2 = $null; $secure = $null
+        [GC]::Collect()
+    } | Out-Null
+
+    Invoke-Step -Name "Review local users and prompt for actions (individual)" -Action {
         $users = Get-LocalUser | Sort-Object Name
         foreach ($u in $users) {
             Write-Host ""
             Write-Host ("User: {0} (Enabled={1}, PasswordRequired={2})" -f $u.Name, $u.Enabled, $u.PasswordRequired) -ForegroundColor Cyan
-            $action = Read-Host "Action for '$($u.Name)'? [K]eep / [D]isable / [E]nable / [P]assword change / [S]kip user"
+            $action = Read-Host "Action for '$($u.Name)' ? [K]eep / [D]isable / [E]nable / [P]assword change / [S]kip user"
             if ($null -eq $action) { $action = '' }
             switch ($action.Trim().ToUpperInvariant()) {
                 'D' {
-                    if (Get-Confirmation -Prompt "Disable user '$($u.Name)'?" ) {
+                    if (Get-Confirmation -Prompt "Disable user '$($u.Name)' ?" ) {
                         Disable-LocalUser -Name $u.Name -ErrorAction Stop
                         Write-Log "Disabled user '$($u.Name)'." "PASS"
                     } else { Write-Log "Did not disable '$($u.Name)'." "SKIP" }
                 }
                 'E' {
-                    if (Get-Confirmation -Prompt "Enable user '$($u.Name)'?" ) {
+                    if (Get-Confirmation -Prompt "Enable user '$($u.Name)' ?" ) {
                         Enable-LocalUser -Name $u.Name -ErrorAction Stop
                         Write-Log "Enabled user '$($u.Name)'." "PASS"
                     } else { Write-Log "Did not enable '$($u.Name)'." "SKIP" }
@@ -1657,6 +1901,7 @@ function Invoke-UserRemediation {
             foreach ($m in $admins) {
                 Write-Host ""
                 Write-Host "Administrators member: $($m.Name) ($($m.ObjectClass))" -ForegroundColor Yellow
+                Write-Host "WARNING: Removing the wrong account (your current user or last enabled admin) can lock you out of admin access." -ForegroundColor Yellow
                 if (Get-Confirmation -Prompt "Remove '$($m.Name)' from Administrators?") {
                     try {
                         Remove-LocalGroupMember -Group 'Administrators' -Member $m.Name -ErrorAction Stop
@@ -1673,7 +1918,9 @@ function Invoke-UserRemediation {
         }
     } | Out-Null
 
-    Invoke-SectionPause -Message "Section 15 complete. Press Enter to continue to Section 16" -AllowAbort
+    $Script:NextSectionTitle = 'Evidence Collection & Documentation'
+    $transition = Invoke-SectionPause -NextSectionNumber 16 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 15 -Title "User Account Remediation" -Status "PASS" -Notes "Interactive user/admin remediation completed"
     return $true
 }
@@ -1785,7 +2032,9 @@ function Invoke-EvidenceCollection {
     } | Out-Null
 
     Write-Log "Evidence collection complete: $evidenceDir" "PASS"
-    Invoke-SectionPause -Message "Section 16 complete. Press Enter to continue to Section 17 (final report)" -AllowAbort
+    $Script:NextSectionTitle = 'Final Review & Report'
+    $transition = Invoke-SectionPause -NextSectionNumber 17 -NextSectionTitle $Script:NextSectionTitle
+    if ($transition -eq 'Quit' -or $Script:QuitRequested) { throw "Execution stopped by user at section boundary." }
     Add-SectionResult -Number 16 -Title "Evidence Collection & Documentation" -Status "PASS" -Notes "Evidence exported to $evidenceDir"
     return $true
 }
@@ -1860,7 +2109,7 @@ function Invoke-FinalReport {
 # -----------------------------------------------------------------------------
 # MAIN EXECUTION
 # -----------------------------------------------------------------------------
-function Invoke-SurfSecurityHardening {
+function Invoke-SuCSHardening {
     [CmdletBinding()]
     param()
 
@@ -1868,7 +2117,7 @@ function Invoke-SurfSecurityHardening {
 
     Write-Host ""
     Write-Host "==============================================================" -ForegroundColor Cyan
-    Write-Host "  SurfSecuritySteps - Windows 10 Hardening (CyberPatriot)" -ForegroundColor Cyan
+    Write-Host "  SuCS - Windows 10 Hardening (Southern Utah Cyber Security)" -ForegroundColor Cyan
     Write-Host "==============================================================" -ForegroundColor Cyan
     Write-Host "Session ID : $($Script:SessionId)"
     Write-Host "Log File   : $($Script:LogFile)"
@@ -1881,9 +2130,24 @@ function Invoke-SurfSecurityHardening {
     Write-Host " - Password prompts are UNMASKED by request and are NOT stored/logged."
     Write-Host ""
 
-    if (-not (Get-Confirmation -Prompt "Start SurfSecurity hardening run now?" -DefaultYes)) {
+    $startInput = Read-Host "SuCS hardening run now? [Y/n or Section#]"
+    if ($null -eq $startInput) { $startInput = '' }
+    $startInput = $startInput.Trim()
+
+    $startSection = 0
+    if ([string]::IsNullOrWhiteSpace($startInput) -or $startInput -match '^(y|yes)$') {
+        $startSection = 0
+    } elseif ($startInput -match '^(n|no|q|quit)$') {
         Write-Log "Operator cancelled before start." "WARN"
         return
+    } elseif ($startInput -match '^\d+$') {
+        $startSection = [int]$startInput
+        if ($startSection -lt 0 -or $startSection -gt 17) {
+            throw "Invalid section number '$startSection'. Valid range is 0-17."
+        }
+        Write-Log "Operator requested to jump directly to Section $startSection." "NOTE"
+    } else {
+        throw "Invalid input '$startInput'. Enter Y, N, or a section number (0-17)."
     }
 
     $sections = @(
@@ -1897,7 +2161,7 @@ function Invoke-SurfSecurityHardening {
         @{ Number=7;  Title='Audit Policy & Logging';                        Action={ Invoke-AuditPolicyHardening } },
         @{ Number=8;  Title='Local Security / UAC / System Hardening';       Action={ Invoke-LocalSecurityHardening } },
         @{ Number=9;  Title='Applications, Features, and Startup Review';    Action={ Invoke-AppFeatureHardening } },
-        @{ Number=10; Title='Shares, Filesystem, and Remote Access Surface'; Action={ Invoke-SharesAndSurfaceHardening } },
+        @{ Number=10; Title='Shares, Filesystem, and Remote Access Review'; Action={ Invoke-SharesAndAccessHardening } },
         @{ Number=11; Title='Browser / Remote Tools / Common Misconfig Checks'; Action={ Invoke-CommonMisconfigHardening } },
         @{ Number=12; Title='Local Security Policy Export / Review';         Action={ Invoke-LocalSecurityPolicyReview } },
         @{ Number=13; Title='Malware Scan / Defender Response Actions';     Action={ Invoke-MalwareScanActions } },
@@ -1910,24 +2174,39 @@ function Invoke-SurfSecurityHardening {
     foreach ($s in $sections) {
         $num = [int]$s.Number
         $title = [string]$s.Title
-        try {
-            if ($num -gt 0) {
-                # Pre-section confirmation gate (section 0 already confirmed internally)
-                if (-not (Get-Confirmation -Prompt "Run Section $num - $title?" -DefaultYes)) {
-                    Write-Log "Section $num skipped by operator: $title" "SKIP"
-                    Add-SectionResult -Number $num -Title $title -Status "SKIP" -Notes "Skipped by operator before execution"
-                    continue
-                }
-            }
 
+        if ($num -lt $startSection) {
+            continue
+        }
+
+        if ($null -ne $Script:SkipNextSectionNumber -and $num -eq [int]$Script:SkipNextSectionNumber) {
+            Write-Log "Section $num skipped by operator choice at previous section boundary: $title" "SKIP"
+            Add-SectionResult -Number $num -Title $title -Status "SKIP" -Notes "Skipped from previous section boundary prompt"
+            $Script:SkipNextSectionNumber = $null
+            continue
+        }
+
+        try {
             & $s.Action
+
             # Most sections add their own PASS result; avoid duplicate if already present
             $already = $Script:SectionResults | Where-Object { $_.Section -eq $num } | Select-Object -First 1
             if (-not $already) {
                 Add-SectionResult -Number $num -Title $title -Status "PASS" -Notes "Completed"
             }
+
+            # For the final section, no next-section prompt is needed
+            if ($num -eq 17) { break }
+
         } catch {
             $msg = $_.Exception.Message
+
+            # User requested quit at a section boundary prompt
+            if ($msg -eq 'Execution stopped by user at section boundary.') {
+                Write-Log "Run stopped by operator at section boundary (after Section $num context)." "WARN"
+                break
+            }
+
             Write-Log "Section $num FAILED: $title :: $msg" "ERROR"
             $already = $Script:SectionResults | Where-Object { $_.Section -eq $num } | Select-Object -First 1
             if (-not $already) {
@@ -1935,7 +2214,7 @@ function Invoke-SurfSecurityHardening {
             }
 
             if ($Script:FailSafeMode) {
-                Write-Host "" 
+                Write-Host ""
                 Write-Host "FAIL-SAFE STOP: Section $num failed." -ForegroundColor Red
                 Write-Host "Error: $msg" -ForegroundColor Red
                 Write-Host "Fix the issue manually, then you can rerun the script." -ForegroundColor Yellow
@@ -1966,7 +2245,7 @@ function Invoke-SurfSecurityHardening {
 
 # Entrypoint
 try {
-    Invoke-SurfSecurityHardening
+    Invoke-SuCSHardening
 } catch {
     # Last-resort catch to ensure error is visible and logged when possible
     $errMsg = $_.Exception.Message
