@@ -1,6 +1,6 @@
 # SurfSecuritySteps
 
-Interactive Windows 10 security hardening PowerShell script (CyberPatriot-style workflow).
+Interactive Windows 10 security hardening PowerShell script.
 
 ## What it does
 - Runs section-by-section (Sections 0-17) with confirmation prompts
