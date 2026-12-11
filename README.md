@@ -16,7 +16,7 @@ Interactive Windows 10 security hardening PowerShell script (Southern Utah Cyber
 ## Usage (Windows 10, elevated PowerShell)
 ```powershell
 Set-ExecutionPolicy Bypass -Scope Process -Force
-.\SurfSecuritySteps.ps1
+.\SuCS-Script.ps1
 ```
 
 Optional parameters:
@@ -29,3 +29,10 @@ Optional parameters:
 - Some settings may require reboot.
 - Domain GPO may override local policy changes.
 - Use a strong password that meets local/domain complexity requirements.
+
+
+## Credits / AI Disclaimer
+- **Author/Maintainer:** KoruRude
+- **AI assistance:** Big Pickle (via OpenCode) assisted with drafting and editing this script/documentation.
+
+This project includes AI-assisted content. Review, test, and validate the script in a safe environment (VM/snapshot) before using it on any system you care about. You are responsible for understanding and approving any changes it makes.

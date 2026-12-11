@@ -11,6 +11,7 @@
     - Password prompts use unmasked Read-Host (plain text) by user request
     - Password values are NEVER stored, exported, or written to logs
     - Run in an elevated PowerShell session
+    - AI assistance: Big Pickle (via OpenCode) assisted with drafting/editing. Review before use.
 
 .PARAMETER LogPath
     Optional path for log file. Defaults to Desktop\SuCSLogs\<timestamp>-SuCS.log
